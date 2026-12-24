@@ -258,10 +258,11 @@ def inspect_file(path, progress=None, only_size=False, *, thumbnail=False):
         if job.pdf:
             with pdf.open(job.path, attempt_recovery=False) as doc:
                 ensure_readable(doc)
+                scan_cache = {}
                 for i, page in enumerate(doc.pages, 1):
                     if progress:
                         progress(i, len(doc.pages))
-                    job.pages.append(Page() if only_size else analyze(page))
+                    job.pages.append(Page() if only_size else analyze(page, scan_cache))
                 if not only_size:
                     corroborate(job.pages)
         else:

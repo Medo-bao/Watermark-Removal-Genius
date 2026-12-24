@@ -79,11 +79,16 @@ def clusters(bits, spans):
     """横向合并相邻部件，保持上下行独立。"""
     h, w = bits.shape
     rad = max(4, round(min(w, h * 5) * 0.009))
-    joined = np.asarray(Image.fromarray(bits.astype(np.uint8)).filter(ImageFilter.MaxFilter(3)))
-    wide = np.pad(joined, ((0, 0), (rad + 1, rad)))
+    # 先补足左右留白，再合并相邻笔画。靠边时直接在原宽度上膨胀会截去首尾字符。
+    joined = bits.copy()
+    joined[1:] |= bits[:-1]
+    joined[:-1] |= bits[1:]
+    rad += 1
+    wide = np.pad(joined, ((0, 0), (2 * rad + 1, 2 * rad)))
     index = np.cumsum(wide, axis=1, dtype=np.int32)
     for l, t, r, b, n, _ in spans(index[:, 2 * rad + 1 :] > index[:, : -2 * rad - 1]):
-        l, t, r, b = max(0, l + rad + 1), t + 1, min(w, r - rad - 1), b - 1
+        r -= 2 * rad
+        t, b = t + 1, b - 1
         if n > 30 and b - t >= 6 and r > l:
             yield int(l), int(t), int(r), int(b)
 
@@ -114,6 +119,28 @@ def has_handle(bits, offset):
             if match_prefix(sample, True)[0] > 0.57:
                 return True
     return False
+
+
+def account_tail(ink, offset):
+    """核对号字后的窄字符和基线，避开平台名开头的中文标题。"""
+    h, w = ink.shape
+    letters = []
+    for a, b in runs(ink.any(0)):
+        if a < offset - 0.18 * h:
+            continue
+        y = np.flatnonzero(ink[:, a:b].any(1))
+        height = y[-1] + 1 - y[0]
+        if 0.14 * h < b - a < 0.80 * h and height > 0.48 * h:
+            letters.append((a, b, y[-1]))
+    if len(letters) < 3:
+        return False
+    x, r, baseline = np.asarray(letters).T
+    return (
+        x[0] - offset < 1.7 * h
+        and w - r[-1] < h
+        and np.median(np.diff(x)) < 0.86 * h
+        and np.median(abs(baseline - np.median(baseline))) < h * 0.16
+    )
 
 
 def badge_score(crop, letters):
@@ -334,10 +361,24 @@ def candidates(detail, spans):
                 if not 0.12 < ink.mean() < 0.70:
                     continue
                 score, name, lead, length = match_prefix(ink)
-                if not name or score < (0.78 if name == "@" else 0.64):
-                    continue
                 pieces = [(l, t, r, b)]
-                if name.endswith("号"):
+                if not name or score < (0.78 if name == "@" else 0.64):
+                    # 实色 @ 账号的字缝易被反向识别为暗字。只在下角核实独立的 @ 和紧随的昵称。
+                    if (
+                        not offset
+                        or min(l, w - r, band - b) < 2
+                        or max(min(l, w - r), band - b) > 1.6 * size
+                        or r - l < 4 * size
+                        or (plane[t:b, l:r][ink] > 238).mean() < 0.42
+                        or not has_handle(ink, 0)
+                    ):
+                        continue
+                    score, _, lead, length = match_prefix(ink, True)
+                    if lead or score < 0.81:
+                        continue
+                    name = "独立 @昵称"
+                elif name.endswith("号"):
+                    identified = account_tail(ink, lead + length)
                     # 胶囊标识或短品牌名与账号行左右对齐，限制距离和宽度。
                     logos = rects
                     if name == "小红书号" and bright:
@@ -363,6 +404,8 @@ def candidates(detail, spans):
                     ]
                     if above:
                         pieces.append(max(above, key=lambda v: (v[2] - v[0]) * (v[3] - v[1])))
+                    if not identified:
+                        name = None
                 elif name == "@":
                     if not lead or r - l - lead < 3.5 * size or not offset:
                         continue
@@ -390,8 +433,7 @@ def candidates(detail, spans):
                 y = min(p[1] for p in pieces) + offset - pad
                 u = max(p[2] for p in pieces) + pad
                 v = max(p[3] for p in pieces) + offset + pad
-                if min(x, y, w - u, h - v) < 0:
-                    continue
+                x, y, u, v = max(0, x), max(0, y), min(w, u), min(h, v)
                 parts = tuple(
                     (
                         (a - x) / (u - x),
@@ -511,14 +553,18 @@ def restore(rgb, data, protect, grow, gradient_fill):
             # 上方胶囊中有镂空和底板，均属于图标。
             mask[t:b, l:r] = True
     zone = grow(mask, radius)
-    if not mask.any() or zone[[0, -1]].any() or zone[:, [0, -1]].any():
+    if not mask.any():
         return False
+    edge = zone[[0, -1]].any() or zone[:, [0, -1]].any()
     y, x = np.nonzero(zone)
-    gradient = gradient_fill(rgb, zone, y, x)
+    gradient = gradient_fill(rgb, zone | protect, y, x)
     if gradient is not None:
         fixed = rgb.copy()
         fixed[y, x] = gradient
     else:
+        if edge:
+            # 贴边缺口没有两侧样本，只采信有足够背景支持的渐变拟合。
+            return False
         fixed = weave_fill(rgb, mask, zone, protect, grow)
         if fixed is not None and trial_metrics(rgb, fixed)[0] > 0.12:
             rgb[:] = fixed

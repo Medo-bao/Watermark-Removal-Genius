@@ -13,8 +13,8 @@ def opacity(plane, distances):
     """在白色叠加模型中求不透明度下界。黑色叠加使用反相输入。
     一条窄笔画的两岸都应比中心暗，避免复制自然光照的单向台阶。
     """
-    plane = plane.astype(np.float32)
-    best = np.zeros_like(plane)
+    # 端点中较亮的值越小，覆盖率下界越大。先在原位深上选最优端点，最后只除一次。
+    best = plane.copy()
     for d in sorted(set(distances)):
         for axis in (0, 1):
             if d < 1 or plane.shape[axis] <= 2 * d:
@@ -22,8 +22,8 @@ def opacity(plane, distances):
             a, b = (plane.T, best.T) if axis else (plane, best)
             s = np.maximum(a[: -2 * d], a[2 * d :])
             slot = b[d:-d]
-            np.maximum(slot, (a[d:-d] - s) / np.maximum(48, 255 - s), out=slot)
-    return best
+            np.minimum(slot, s, out=slot)
+    return (plane - best).astype(np.float32) / np.maximum(48, 255 - best)
 
 
 def estimate(values):
@@ -329,7 +329,10 @@ def incompatible_color(rgb, sign, alpha):
         base = (rim[:2].mean(0) + rim[-2:].mean(0)) * 0.5
         core = work.min(2) > base.min(1) + 0.73 * alpha * (255 - base.min(1))
         if core.sum() < 32:
-            return False
+            # 字缝与字边也可能产生一个看似可信的反向峰。背景稳定且强反差
+            # 几乎都在相反方向时，不能按这一极性填补字缝。
+            delta = (work - base).mean(2)
+            return (delta < -36).mean() > 0.08 and (delta > 24).mean() < 0.015
         ink = work[core]
         reference = np.broadcast_to(base, work.shape)[core]
         fixed = np.max(abs(ink - np.median(ink, axis=0)), axis=1) < 0.75
@@ -349,11 +352,13 @@ def incompatible_color(rgb, sign, alpha):
     return np.max(abs(observed - ref)) > 6
 
 
-def candidates(im, detail, spans, border_rows, bridge, grow):
+def candidates(im, detail, spans, border_rows, bridge, grow, available):
     """重叠行按修复后的局部质量竞争。先按位置合并相近阈值，保留两种极性。"""
     h, w = detail.shape[:2]
     groups = []
     for box, sign, alpha, ratio, n in rows(detail, spans, border_rows):
+        if not available(box):
+            continue
         l, t, r, b = box
         for origin, choices in groups:
             x, y, u, v = origin
@@ -375,21 +380,36 @@ def candidates(im, detail, spans, border_rows, bridge, grow):
                 continue
             size = max(6, round(ratio * min(w, h)))
             area = detail[t:b, l:r]
-            quiet = quiet_strokes(area, sign, alpha, size, grow) is not None
+            quiet_mask = quiet_strokes(area, sign, alpha, size, grow)
+            # 有损压缩会把字边扩散到整块像素。只在扩大的外圈确实回到底色时增加余量。
+            if quiet_mask is None and min(b - t, r - l) >= 16 and size >= 12:
+                pad = min(9, max(3, round(size * 0.19)))
+                xl, yt, xr, yb = max(0, l - pad), max(0, t - pad), min(w, r + pad), min(h, b + pad)
+                wider = detail[yt:yb, xl:xr]
+                quiet_mask = quiet_strokes(wider, sign, alpha, size, grow)
+                if quiet_mask is not None:
+                    area = wider
+                    l, t, r, b = xl, yt, xr, yb
+                    box = l / w, t / h, r / w, b / h
             x, y = max(0, l - size), max(0, t - size)
             source = detail[y : b + size, x : r + size]
+            quiet = quiet_mask is not None
             if incompatible_color(area, sign, alpha):
                 quality, gain = -1.0, 0.0
             else:
                 repaired = source.copy()
-                restore(
-                    repaired,
-                    (l - x, t - y, r - x, b - y),
-                    (sign, alpha, ratio),
-                    np.zeros(source.shape[:2], bool),
-                    bridge,
-                    grow,
-                )
+                if quiet:
+                    patch = repaired[t - y : b - y, l - x : r - x]
+                    restore_quiet(patch, quiet_mask, np.zeros_like(quiet_mask), bridge, grow)
+                else:
+                    restore(
+                        repaired,
+                        (l - x, t - y, r - x, b - y),
+                        (sign, alpha, size / min(source.shape[:2])),
+                        np.zeros(source.shape[:2], bool),
+                        bridge,
+                        grow,
+                    )
                 # 同一位置的候选比较净消除量，不能让只抹掉一小片的框靠比例胜出。
                 quality, gain = trial_metrics(source, repaired)
             near = max(min(l, w - r), min(t, h - b)) < 1.25 * size
@@ -397,21 +417,19 @@ def candidates(im, detail, spans, border_rows, bridge, grow):
             if n == 2:
                 trusted = trusted and 0.32 < alpha < 0.8 and near and quiet
             score = quality + 0.12 * quiet + min(n, 10) * 0.008
-            trials.append((trusted, score, box, sign, alpha, ratio, n, near, gain))
+            trials.append((trusted, score, box, sign, alpha, ratio, n, near, quiet, gain))
         if trials:
             scale = max(1.0, max(v[-1] for v in trials))
-            trusted, score, box, sign, alpha, ratio, n, near, _ = max(
+            trusted, score, box, sign, alpha, ratio, n, near, quiet, _ = max(
                 trials, key=lambda v: (v[0], v[1] + 0.35 * max(0, v[-1]) / scale)
             )
             x, y, r, b = (round(p * d) for p, d in zip(box, im.size * 2))
             size = max(6, round(ratio * min(im.size)))
-            quiet = (
-                near
-                and (r - x) * (b - y) <= 900000
-                and quiet_strokes(np.asarray(im.crop((x, y, r, b))), sign, alpha, size, grow)
-                is not None
-            )
-            yield box, (sign, alpha, ratio), quiet, n, score, trusted
+            if near and im.size != (w, h):
+                quiet = (r - x) * (b - y) <= 900000 and quiet_strokes(
+                    np.asarray(im.crop((x, y, r, b))), sign, alpha, size, grow
+                ) is not None
+            yield box, (sign, alpha, ratio), near and quiet, n, score, trusted
 
 
 def color_strokes(rgb, grow):
@@ -539,29 +557,44 @@ def quiet_strokes(rgb, sign, alpha, size, grow):
     margin = max(2, min(6, round(size * 0.055)))
     if not 0.68 * size <= height <= 1.48 * size or width < 1.78 * height:
         return
-    if min(x.min(), w - 1 - x.max(), y.min(), h - 1 - y.max()) <= margin + 1:
+    clearance = min(x.min(), w - 1 - x.max(), y.min(), h - 1 - y.max())
+    if clearance <= margin + 1:
         return
-    mask = grow(ink, margin)
-    near = grow(mask, max(3, size // 8)) & ~mask
-    if near.sum() < 40:
-        return
-    background = work[near].astype(np.float32)
-    # 单色文字本身就会拉高整框方差。只量取笔画以外的梯度和底色跨度。
-    if np.max(np.ptp(np.percentile(background, [1, 99], axis=0), axis=0)) > 57:
-        return
-    for axis in (0, 1):
-        view = np.swapaxes(work, 0, axis)
-        rim = np.swapaxes(near, 0, axis)
-        adjacent = rim[1:] & rim[:-1]
-        if not adjacent.any():
+    # 测量紧邻字边的噪声，逐圈跟踪 JPEG 振铃。强轮廓和一直延伸到外圈的纹理不扩张。
+    for radius in range(margin, min(clearance, margin + 7), 2):
+        mask = grow(ink, radius)
+        near = grow(mask, max(3, size // 8)) & ~mask
+        if near.sum() < 40:
             return
-        step = np.abs(view[1:][adjacent].astype(np.int16) - view[:-1][adjacent])
-        if np.percentile(step.max(1), 99) > 9:
+        background = work[near].astype(np.float32)
+        if np.ptp(np.percentile(background, [1, 99], axis=0), axis=0).max() > 57:
             return
+        noise = 0
+        for axis in (0, 1):
+            view = np.swapaxes(work, 0, axis)
+            rim = np.swapaxes(near, 0, axis)
+            adjacent = rim[1:] & rim[:-1]
+            if not adjacent.any():
+                return
+            step = np.abs(view[1:][adjacent].astype(np.int16) - view[:-1][adjacent])
+            noise = max(noise, np.percentile(step.max(1), 99))
+        if noise <= 6:
+            break
+        if noise > 27:
+            return
+    else:
+        return
     base = np.median(background, axis=0)
     target = base + (255 - base) * alpha
     # 分段核对整行，拒绝只碰巧匹配到一个高光或实色标题的情形。
-    matched = ink & (np.abs(work - target).max(2) < max(13, contrast * 0.13))
+    delta = work - target
+    limit = max(13, contrast * 0.13)
+    matched = ink & (np.abs(delta).max(2) < limit)
+    if radius > margin:
+        # JPEG 色度抽样会让细笔画带上周围的颜色。只在振铃已消退且亮度仍符合
+        # 白色叠加模型时，用亮度误差与有限的色偏共同复核字芯。
+        luminance = delta @ np.array([0.299, 0.587, 0.114], np.float32)
+        matched |= ink & (abs(luminance) < limit) & (abs(delta).max(2) < 1.75 * limit)
     for part in np.array_split(matched[y.min() : y.max() + 1, x.min() : x.max() + 1], 4, axis=1):
         if part.mean() < 0.07:
             return
@@ -988,17 +1021,16 @@ def unmix(color, strength, alpha, core, *, size, grow, diagonal=False):
 
 def samples(rgb, *, with_ink=False, limit=0.82):
     """仅采集颜色向同一端移动的边缘。短跨距保留细笔，长跨距跨过 JPEG 造成的模糊带。"""
-    data = rgb.astype(np.float32)
+    green = rgb[:, :, 1].astype(np.int16)
     stack = []
     for ax in (0, 1):
-        plane = np.swapaxes(data, 0, ax)
+        plane = np.swapaxes(rgb, 0, ax)
+        g = np.swapaxes(green, 0, ax)
         for d in (2, 3, 5):
-            a, b = plane[:-d], plane[d:]
-            y, x = np.where(np.abs(a[:, :, 1] - b[:, :, 1]) > 18)
-            first, second = a[y, x], b[y, x]
-            bright = first[:, 1:2] > second[:, 1:2]
-            color = np.where(bright, first, second)
-            base = np.where(bright, second, first)
+            y, x = np.where(abs(g[:-d] - g[d:]) > 18)
+            bright = g[:-d][y, x] > g[d:][y, x]
+            color = plane[y + (~bright) * d, x].astype(np.float32)
+            base = plane[y + bright * d, x].astype(np.float32)
             vec = 255 - base
             frac = ((color - base) * vec).sum(1) / (vec * vec).sum(1)
             err = np.abs(color - base - vec * frac[:, None]).max(1)
@@ -1009,12 +1041,13 @@ def samples(rgb, *, with_ink=False, limit=0.82):
     return np.concatenate(stack).T
 
 
-def measured_corners(rgb, *, accounts=False):
+def measured_corners(rgb):
     """纹理会切碎连通字形，改用多个笔画边缘共同支持的混色比例定位横排字。"""
     h, w = rgb.shape[:2]
     unit = min(h, w)
+    labels, corners = [], []
     if unit < 160:
-        return
+        return labels, corners
     cw, ch = round(w * 0.43), round(h * 0.19)
     for y0 in (0, h - ch):
         for x0 in (0, w - cw):
@@ -1022,78 +1055,82 @@ def measured_corners(rgb, *, accounts=False):
             if np.ptp(tile[:, :, 1]) < 35:
                 continue
             for sign in (1, -1):
-                sx, sy, rates, *ink = samples(
-                    tile if sign == 1 else 255 - tile,
-                    with_ink=True,
-                    limit=0.93 if accounts else 0.82,
-                )
-                if len(rates) < 150:
+                # 两类检测只在透明度范围和证据门槛上不同，共用角落采样。
+                data = samples(tile if sign == 1 else 255 - tile, with_ink=True, limit=0.93)
+                if data.shape[1] < 150:
                     continue
-                hist = np.bincount(np.rint(rates * 200).astype(int), minlength=201)
-                counts = np.convolve(hist, np.ones(3), "same")
-                base = (np.convolve(hist, np.ones(21), "same") - counts) / 6
-                score = (counts - base) / np.sqrt(base + 1)
-                start, stop = (105, 177) if accounts else (40, 152)
-                peak = int(np.argmax(score[start:stop])) + start
-                if score[peak] < 7 or counts[peak] - base[peak] < max(85, unit * 0.11):
-                    continue
-                near = abs(rates - peak / 200) <= 0.014
-                alpha = float(np.median(rates[near]))
-                x, y = sx[near].astype(int), sy[near].astype(int)
-                profile = np.convolve(np.bincount(y, minlength=ch), np.ones(5), "same")
-                dense = np.flatnonzero(profile > max(9, profile.max() * 0.16))
-                if not len(dense):
-                    continue
-                bands = np.split(dense, np.flatnonzero(np.diff(dense) > 4) + 1)
-                band = max(bands, key=lambda p: profile[p].sum())
-                t, b = int(band[0]), int(band[-1]) + 1
-                height = b - t
-                in_row = (y >= t) & (y < b)
-                if not 9 <= height <= unit * 0.105 or in_row.mean() < 0.54:
-                    continue
-                columns = np.bincount(x[in_row], minlength=cw)
-                dense = np.flatnonzero(
-                    np.convolve(columns, np.ones(5), "same") >= max(6, 0.24 * height)
-                )
-                if not len(dense):
-                    continue
-                groups = np.split(dense, np.flatnonzero(np.diff(dense) > 1.8 * height) + 1)
-                group = max(groups, key=lambda p: columns[p].sum())
-                l, r = int(group[0]), int(group[-1]) + 1
-                use = in_row & (x >= l) & (x < r)
-                if not (
-                    2.6 * height < r - l < 0.42 * w
-                    and use.sum() >= max(130, 3.8 * height)
-                    and use.mean() > 0.48
-                    and min(x0 + l, w - x0 - r) < 0.14 * w
-                ):
-                    continue
-                coverage = np.histogram(x[use], bins=5, range=(l, r))[0].min() / use.sum()
-                if coverage < (0.012 if accounts else 0.029):
-                    continue
-                # 实色排版的字芯不会随底图改变；窄条纹的边缘则几乎全部朝一个方向。
-                colors = np.asarray(ink)[:, near][:, use]
-                if np.ptp(np.percentile(colors, [10, 90], axis=1), axis=0).max() < (
-                    5 if accounts else 9
-                ):
-                    continue
-                green = tile[:, :, 1].astype(np.int16)
-                ix, iy = np.clip(x[use], 2, cw - 3), np.clip(y[use], 2, ch - 3)
-                gx = (green[iy, ix + 2] - green[iy, ix - 2]).astype(float)
-                gy = (green[iy + 2, ix] - green[iy - 2, ix]).astype(float)
-                if (
-                    np.hypot((gx * gx - gy * gy).sum(), 2 * (gx * gy).sum())
-                    > 0.76 * (gx * gx + gy * gy).sum()
-                ):
-                    continue
-                pad = max(3, round(0.3 * height))
-                box = (
-                    max(0, x0 + l - pad) / w,
-                    max(0, y0 + t - pad) / h,
-                    min(w, x0 + r + pad) / w,
-                    min(h, y0 + b + pad) / h,
-                )
-                yield box, sign * alpha, height / unit, float(score[peak])
+                for accounts, result in ((True, labels), (False, corners)):
+                    chosen = data if accounts else data[:, data[2] < 0.82]
+                    if chosen.shape[1] < 150:
+                        continue
+                    match = measured_row(tile, chosen, unit, x0, y0, w, h, accounts)
+                    if match:
+                        box, alpha, height, score = match
+                        result.append((box, sign * alpha, height, score))
+    return labels, corners
+
+
+def measured_row(tile, data, unit, x0, y0, w, h, accounts):
+    ch, cw = tile.shape[:2]
+    sx, sy, rates, *ink = data
+    hist = np.bincount(np.rint(rates * 200).astype(int), minlength=201)
+    counts = np.convolve(hist, np.ones(3), "same")
+    base = (np.convolve(hist, np.ones(21), "same") - counts) / 6
+    score = (counts - base) / np.sqrt(base + 1)
+    start, stop = (105, 177) if accounts else (40, 152)
+    peak = int(np.argmax(score[start:stop])) + start
+    if score[peak] < 7 or counts[peak] - base[peak] < max(85, unit * 0.11):
+        return
+    near = abs(rates - peak / 200) <= 0.014
+    alpha = float(np.median(rates[near]))
+    x, y = sx[near].astype(int), sy[near].astype(int)
+    profile = np.convolve(np.bincount(y, minlength=ch), np.ones(5), "same")
+    dense = np.flatnonzero(profile > max(9, profile.max() * 0.16))
+    if not len(dense):
+        return
+    bands = np.split(dense, np.flatnonzero(np.diff(dense) > 4) + 1)
+    band = max(bands, key=lambda p: profile[p].sum())
+    t, b = int(band[0]), int(band[-1]) + 1
+    height = b - t
+    in_row = (y >= t) & (y < b)
+    if not 9 <= height <= unit * 0.105 or in_row.mean() < 0.54:
+        return
+    columns = np.bincount(x[in_row], minlength=cw)
+    dense = np.flatnonzero(np.convolve(columns, np.ones(5), "same") >= max(6, 0.24 * height))
+    if not len(dense):
+        return
+    groups = np.split(dense, np.flatnonzero(np.diff(dense) > 1.8 * height) + 1)
+    group = max(groups, key=lambda p: columns[p].sum())
+    l, r = int(group[0]), int(group[-1]) + 1
+    use = in_row & (x >= l) & (x < r)
+    if not (
+        2.6 * height < r - l < 0.42 * w
+        and use.sum() >= max(130, 3.8 * height)
+        and use.mean() > 0.48
+        and min(x0 + l, w - x0 - r) < 0.14 * w
+    ):
+        return
+    coverage = np.histogram(x[use], bins=5, range=(l, r))[0].min() / use.sum()
+    if coverage < (0.012 if accounts else 0.029):
+        return
+    # 实色排版的字芯不会随底图改变；窄条纹的边缘则几乎全部朝一个方向。
+    colors = np.asarray(ink)[:, near][:, use]
+    if np.ptp(np.percentile(colors, [10, 90], axis=1), axis=0).max() < (5 if accounts else 9):
+        return
+    green = tile[:, :, 1].astype(np.int16)
+    ix, iy = np.clip(x[use], 2, cw - 3), np.clip(y[use], 2, ch - 3)
+    gx = (green[iy, ix + 2] - green[iy, ix - 2]).astype(float)
+    gy = (green[iy + 2, ix] - green[iy - 2, ix]).astype(float)
+    if np.hypot((gx * gx - gy * gy).sum(), 2 * (gx * gy).sum()) > 0.76 * (gx * gx + gy * gy).sum():
+        return
+    pad = max(3, round(0.3 * height))
+    box = (
+        max(0, x0 + l - pad) / w,
+        max(0, y0 + t - pad) / h,
+        min(w, x0 + r + pad) / w,
+        min(h, y0 + b + pad) / h,
+    )
+    return box, alpha, height / unit, float(score[peak])
 
 
 def projected_extent(values, radius, window, max_center, fraction):

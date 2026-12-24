@@ -324,21 +324,24 @@ def ink_layers(rgb, paper):
             dest[(right - left > max(32, min(bits.shape) * 0.09)) & ~through] = False
         yield "pale", clean
         return
-    gray = (lo + hi) // 2
     # 亮、暗两种覆盖方式分开分析。两侧均有对比的窄笔画比普通物体轮廓更可信。
-    k = max(3, min(gray.shape) // 70)
+    k = max(3, min(lo.shape) // 70)
     for kind, sign in (("light", 1), ("dark", -1)):
-        strength = np.zeros_like(gray)
         center = lo if sign == 1 else 255 - hi
+        edge = center.copy()
         avg = np.asarray(
             Image.fromarray(center.astype(np.uint8)).filter(ImageFilter.BoxBlur(k * 2)),
             dtype=np.int16,
         )
         for distance in (max(2, k // 2), k, 2 * k, 3 * k):
             for axis in (0, 1):
-                pair = np.maximum(np.roll(center, distance, axis), np.roll(center, -distance, axis))
-                strength = np.maximum(strength, center - pair)
-        mask = (center - avg > 12) & (strength > 15) & (center > 85) & ((hi - lo) < 118)
+                # 对边没有可用样本时不跨越画面边界取色。
+                src = np.swapaxes(center, 0, axis)
+                if len(src) > 2 * distance:
+                    pair = np.maximum(src[: -2 * distance], src[2 * distance :])
+                    slot = np.swapaxes(edge, 0, axis)[distance:-distance]
+                    np.minimum(slot, pair, out=slot)
+        mask = (center - avg > 12) & (center - edge > 15) & (center > 85) & ((hi - lo) < 118)
         mask[[0, -1], :] = False
         mask[:, [0, -1]] = False
         yield kind, mask
@@ -568,9 +571,11 @@ def detect(im, document=False):
         return []
     logo = flattened_logo(im)
     marks = [logo] if logo else []
-    thumb = im.copy()
-    thumb.thumbnail((1152, 1152), Image.Resampling.LANCZOS)
-    rgb = np.array(thumb)
+    thumb = im
+    if max(im.size) > 1152:
+        thumb = im.copy()
+        thumb.thumbnail((1152, 1152), Image.Resampling.LANCZOS)
+    rgb = np.asarray(thumb)
     low, high = glaze.extrema(rgb)
     white = Image.fromarray((low > 226).astype(np.uint8) * 255)
     density = np.asarray(white.filter(ImageFilter.BoxBlur(max(10, round(min(thumb.size) * 0.075)))))
@@ -601,9 +606,11 @@ def detect(im, document=False):
                     and (np.ptp(outside, 2) > 18).mean() > 0.1
                 ):
                     marks.append(mark)
-        detail = im.copy()
-        detail.thumbnail((1520, 1520), Image.Resampling.LANCZOS)
-        detailed_rgb = np.asarray(detail)
+        detail = im
+        if max(im.size) > 1520:
+            detail = im.copy()
+            detail.thumbnail((1520, 1520), Image.Resampling.LANCZOS)
+        detailed_rgb = rgb if detail is thumb else np.asarray(detail)
         if not document:
             badge = social.pale_badge(detailed_rgb, spans)
             if badge:
@@ -624,7 +631,14 @@ def detect(im, document=False):
                     mark.hold(warning)
                 marks.append(mark)
 
-            accounts = list(social.candidates(detailed_rgb, spans))
+            accounts = []
+            for box, name, data in social.candidates(detailed_rgb, spans):
+                if name is None:
+                    add_label("social", box, "平台名称 · 待确认", data, "未找到明确的账号字符")
+                else:
+                    accounts.append((box, name, data))
+            for box, height in lettering.dated_signatures(detailed_rgb, spans):
+                add_label("dated_signature", box, "手写署名与日期", height)
             for box, alpha, follows in lettering.stacked(im, detailed_rgb, spans, grow):
                 # 如果两行都能实测出白字混合强度，优先保留穿过署名的背景轮廓。
                 named = next((name for area, name, _ in accounts if overlap(area, box) > 0.7), None)
@@ -633,7 +647,8 @@ def detect(im, document=False):
                     add_label("stacked", box, title, alpha)
                 elif not named:
                     add_label("stacked", box, "双行标题 · 待确认", alpha, "字芯未随背景变化")
-            for box, alpha, height, score in glaze.measured_corners(detailed_rgb, accounts=True):
+            account_rows, corner_rows = glaze.measured_corners(detailed_rgb)
+            for box, alpha, height, score in account_rows:
                 if score < 12 or any(m.on and overlap(m.box, box) > 0.35 for m in marks):
                     continue
                 size = height * min(detail.size)
@@ -661,19 +676,27 @@ def detect(im, document=False):
                         (poly, alpha, height, (name, box[2])),
                     )
             for box, name, data in accounts:
-                add_label("social", box, "平台角标 · " + name, data)
+                if name != "独立 @昵称":
+                    add_label("social", box, "平台角标 · " + name, data)
             for box in glaze.shadow_rows(im, detailed_rgb, spans, border_rows, grow):
                 if photo_area(box) and not any(overlap(m.box, box) > 0.35 for m in marks):
                     marks.append(Mark("shadow", box, "文字与投影"))
+            for box, name, data in accounts:
+                if name == "独立 @昵称":
+                    add_label("social", box, name, data)
             for panel in translucent_panels(detailed_rgb):
                 if photo_area(panel.box) and not any(
                     overlap(m.box, panel.box) > 0.35 for m in marks
                 ):
                     marks.append(panel)
+
+        def available(box):
+            return photo_area(box) and not any(overlap(m.box, box) > 0.35 for m in marks)
+
         for box, data, quiet, n, quality, trusted in glaze.candidates(
-            im, detailed_rgb, spans, border_rows, bridge, grow
+            im, detailed_rgb, spans, border_rows, bridge, grow, available
         ):
-            if not photo_area(box) or any(overlap(m.box, box) > 0.35 for m in marks):
+            if not available(box):
                 continue
             sure = not document and (n >= 6 or quiet) and 0.31 < data[1] < 0.82
             m = Mark(
@@ -692,7 +715,11 @@ def detect(im, document=False):
             for box, compressed in glaze.color_rows(im, detailed_rgb, spans, border_rows, grow):
                 # 只替换未通过试修的黑白候选，保留已有的署名和底板识别结果。
                 if not photo_area(box) or any(
-                    (m.kind == "stacked" or not m.warning and (m.on or m.kind != "glaze"))
+                    (
+                        m.kind in {"stacked", "social"}
+                        or not m.warning
+                        and (m.on or m.kind != "glaze")
+                    )
                     and overlap(m.box, box) > 0.32
                     for m in marks
                 ):
@@ -865,7 +892,7 @@ def detect(im, document=False):
         marks.extend(candidates[:30])
     if photo.any():
         if not document:
-            for box, alpha, height, score in glaze.measured_corners(detailed_rgb):
+            for box, alpha, height, score in corner_rows:
                 if not photo_area(box) or any(
                     (m.on or m.enhanced or m.warning) and overlap(m.box, box) > 0.35 for m in marks
                 ):
@@ -892,6 +919,7 @@ def detect(im, document=False):
                 "glaze",
                 "panel",
                 "signature",
+                "dated_signature",
                 "tint",
                 "shadow",
                 "edge_text",
@@ -1677,14 +1705,15 @@ def repair(im, marks):
             mask[region] |= signature
         if m.kind == "panel":
             fix_panel(rgb, m, protect)
-        if m.kind in {"stacked", "social"}:
+        if m.kind in {"stacked", "social", "dated_signature"}:
             l, t, r, b = pixels(m.box, *im.size)
             args = (rgb[t:b, l:r], m.data, protect[t:b, l:r], grow)
-            ok = (
-                social.restore(*args, gradient_fill)
-                if m.kind == "social"
-                else lettering.restore(*args)
-            )
+            if m.kind == "social":
+                ok = social.restore(*args, gradient_fill)
+            elif m.kind == "dated_signature":
+                ok = lettering.restore_pen(*args, bridge)
+            else:
+                ok = lettering.restore(*args)
             if not ok:
                 m.manual = m.confirmed = False
                 m.hold("边界不完整或残边检查未通过，请用画笔补选")

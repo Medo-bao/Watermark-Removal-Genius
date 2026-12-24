@@ -1,7 +1,7 @@
 """暗色插画上的多行角标。按字行核对合成强度，分别处理字芯与压缩边缘。"""
 
 import numpy as np
-from glaze import extrema, line_samples, trial_metrics
+from glaze import extrema, line_samples, restore_quiet, trial_metrics
 
 
 def runs(bits):
@@ -78,6 +78,112 @@ def pairs(low):
                         (left / w, upper / h, right_edge / w, lower / h),
                         (y + (d + v) / 2 - upper) / (lower - upper),
                     )
+
+
+def pen_ink(rgb):
+    low, high = extrema(rgb)
+    return (low > 154) & (high - low < 34)
+
+
+def dated_signatures(detail, spans):
+    """在暗底下角配对起伏不齐的手写字和居中的小日期。单独的日期不触发。"""
+    h, w = detail.shape[:2]
+    unit = min(w, h)
+    if unit < 200:
+        return
+    width, depth = round(unit * 0.31), round(unit * 0.16)
+    for left in (0, w - width):
+        ink = pen_ink(detail[-depth:, left : left + width])
+        # 排除出界和过大的高光。小图中的日期分隔点可能只剩一个亮像素。
+        parts = [
+            (x, t, r, b)
+            for x, t, r, b, _, _ in spans(ink)
+            if 0 < x < r < width and 0 < t < b < depth and max(r - x, b - t) < 0.55 * depth
+        ]
+        rows = np.zeros(depth, bool)
+        for _, t, _, b in parts:
+            rows[t:b] = True
+        lines = runs(rows)
+        for (t, d), (v, b) in zip(lines, lines[1:]):
+            size, small = d - t, b - v
+            if not (
+                small >= 7
+                and 1.65 * small <= size <= 4.8 * small
+                and 1 <= v - d <= 0.64 * size
+                and depth - b <= 1.2 * size
+            ):
+                continue
+            main = [(x, y, r, z) for x, y, r, z in parts if t <= y < d and z - y >= 0.42 * size]
+            if not 3 <= len(main) <= 10:
+                continue
+            x0 = min(x for x, _, _, _ in main)
+            x1 = max(r for _, _, r, _ in main)
+            wide = x1 - x0
+            # 印刷标题、相机时间戳通常有整齐的基线和统一的字高。
+            if not (
+                2.3 * size < wide < 7.5 * size
+                and (x0 if left == 0 else width - x1) < 1.15 * size
+                and np.ptp([z for _, _, _, z in main]) >= 0.14 * size
+                and np.ptp([z - y for _, y, _, z in main]) >= 0.18 * size
+            ):
+                continue
+            date = sorted(part for part in parts if v <= part[1] < b)
+            dots = [
+                i
+                for i, (x, y, r, z) in enumerate(date)
+                if max(r - x, z - y) <= 0.4 * small and y >= v + 0.53 * small
+            ]
+            if len(dots) != 2:
+                continue
+            i, j = dots
+            if not (2 <= i <= 4 and 1 <= j - i - 1 <= 2 and 1 <= len(date) - j - 1 <= 2):
+                continue
+            if any(z - y < 0.46 * small for k, (_, y, _, z) in enumerate(date) if k not in dots):
+                continue
+            a, c = date[0][0], date[-1][2]
+            if not (
+                0.36 * wide <= c - a <= wide
+                and abs(a + c - x0 - x1) <= 0.26 * wide
+                and 3.4 * small < c - a < 8.5 * small
+                and 0.09 < ink[t:d, x0:x1].mean() < 0.46
+                and 0.13 < ink[v:b, a:c].mean() < 0.59
+            ):
+                continue
+            pad = max(5, round(size * 0.27))
+            l = max(0, left + min(a, x0) - pad)
+            r = min(w, left + max(c, x1) + pad)
+            top = h - depth + t - pad
+            end = min(h, h - depth + b + pad)
+            yield (l / w, top / h, r / w, end / h), size / (end - top)
+            break
+
+
+def restore_pen(rgb, height, protect, grow, bridge):
+    """仅续接手写笔画及抗锯齿边缘，保留字间的原始光带和底纹。"""
+    strokes = pen_ink(rgb)
+    radius = max(1, round(height * len(rgb) * 0.06))
+    mask = grow(strokes, radius)
+    if not 0.04 < strokes.mean() < 0.38 or mask[[0, -1]].any() or mask[:, [0, -1]].any():
+        return False
+    # 细笔的字芯接近白色，强行反解会放大色差。只有笔画两侧都较平滑时才补色。
+    rim = grow(mask, radius + 2) & ~mask
+    if np.percentile(rgb[rim].min(1), 98) > 126:
+        return False
+    for axis in (0, 1):
+        near = np.swapaxes(rim, 0, axis)
+        adjacent = near[1:] & near[:-1]
+        if not adjacent.any():
+            return False
+        step = np.diff(np.swapaxes(rgb, 0, axis).astype(np.int16), axis=0)
+        if np.percentile(abs(step[adjacent]).max(1), 99) > 13:
+            return False
+    fixed = rgb.copy()
+    restore_quiet(fixed, mask, np.zeros_like(mask), bridge, grow)
+    if not clean_edges(rgb, fixed, strokes):
+        return False
+    write = mask & ~protect
+    rgb[write] = fixed[write]
+    return True
 
 
 def opacity_peak(rgb, bits, grow):

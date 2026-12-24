@@ -92,39 +92,108 @@ def explicit(tag):
 
 
 def instructions(commands, resources, initial):
-    """Form 调用继承页面的变换、透明度和填色，q/Q 仅在当前内容流中配对。"""
+    """Form 继承调用处的图形与文字状态。q/Q 也会保存和恢复字号、渲染方式与行距。"""
     stack = []
     state = initial
     for i, ins in enumerate(commands):
         op, args = str(ins.operator), ins.operands
-        ctm, alpha, gray = state
+        ctm, alpha, gray, size, mode, leading = state
         if op == "q":
             stack.append(state)
         elif op == "Q" and stack:
-            state = stack.pop()
+            ctm, alpha, gray, size, mode, leading = stack.pop()
         elif op == "cm" and len(args) == 6:
-            state = (Matrix(*map(float, args)) @ ctm, alpha, gray)
+            ctm = Matrix(*map(float, args)) @ ctm
         elif op == "gs" and args:
             gs = resources.get("/ExtGState", {}).get(str(args[0]), {})
-            state = (ctm, float(gs.get("/ca", alpha)), gray)
+            alpha = float(gs.get("/ca", alpha))
+            if "/Font" in gs:
+                size = abs(float(gs["/Font"][1]))
         elif op in {"g", "rg", "k"} and args:
             col = list(map(float, args))
-            value = min(col) if op != "k" and max(col) - min(col) < 0.12 else 0.0
-            state = (ctm, alpha, value)
+            gray = min(col) if op != "k" and max(col) - min(col) < 0.12 else 0.0
+        elif op == "Tf" and len(args) > 1:
+            size = abs(float(args[-1]))
+        elif op == "Tr" and args:
+            mode = int(args[0])
+        elif op == "TL" and args:
+            leading = float(args[0])
+        elif op == "TD" and len(args) == 2:
+            leading = -float(args[1])
+        state = ctm, alpha, gray, size, mode, leading
         yield i, op, args, state
 
 
-def text_artifacts(page, commands, resources, initial, clip):
-    text = Matrix()
-    size = 0
-    group = None
-    pending = []
+def text_line(page, unit, text, line):
+    """只合并沿同一基线连续绘制的片段，避免按关键词删除长句中的部分文字。"""
+    ctm, alpha, gray, size, mode, _ = line[0][2]
+    if mode != 0 or alpha <= 0 or any(state != line[0][2] for _, _, state in line):
+        return
+    m = text @ ctm
+    em = size * math.hypot(m.a, m.b)
+    if em < unit * 0.035:
+        return
+    theta = abs(math.degrees(math.atan2(m.b, m.a))) % 180
+    tilted = 12 < theta < 78 or 102 < theta < 168
+    faint = 0.02 < alpha <= 0.65 or 0.55 <= gray < 0.99
+    if not tilted and not faint:
+        return
+    fragments = []
+    for _, value, _ in line:
+        if isinstance(value, Array):
+            fragments.extend(str(v) for v in value if isinstance(v, pdf.String))
+        else:
+            fragments.append(str(value))
+    key = "".join(fragments).replace("\x00", "").strip().lower()
+    if not key:
+        return
+    known = "".join(key.split()) in {
+        "draft",
+        "sample",
+        "confidential",
+        "watermark",
+        "preview",
+        "样本",
+        "样张",
+        "草稿",
+        "水印",
+        "仅供参考",
+        "内部资料",
+    }
+    if not (tilted and (faint or known) or known and faint):
+        return
+    width = size * max(1, len(key) * 0.59)
+    rect = view(page, bounds(m.transform(pt) for pt in corners((0, -size * 0.23, width, size))))
+    on = True if known and faint and (tilted or alpha <= 0.65) else None
+    repeat = ()
+    if tilted and 0.03 <= alpha <= 0.5 and em >= 0.05 * unit and len(key) >= 3:
+        repeat = ("text", key[:180], round(theta / 4))
+    return Mark(
+        "ops",
+        rect,
+        "PDF 文字水印" if on else "斜字或标题 · 待确认",
+        on,
+        data=tuple(i for i, _, _ in line),
+        enhanced=known and faint,
+        repeat=repeat,
+    )
+
+
+def text_artifacts(page, commands, resources, initial, clip, draws):
+    text = None
+    line = []
     depth = 0
     start = None
     l, b, r, t = map(float, page.cropbox)
     unit = min(r - l, t - b)
     for i, op, args, state in instructions(commands, resources, initial):
-        ctm, alpha, gray = state
+        if op == "Do" and args:
+            draws.append((i, str(args[0]), state))
+        if op in {"BT", "ET", "Tm", "Td", "TD", "T*", "'", '"'} and line:
+            mark = text_line(page, unit, text, line)
+            if mark is not None:
+                yield mark
+            line.clear()
         if op in ("BDC", "BMC"):
             if start is None:
                 props = args[-1] if len(args) > 1 else None
@@ -151,71 +220,17 @@ def text_artifacts(page, commands, resources, initial, clip):
                 start = None
         elif op == "BT":
             text = Matrix()
-            group = i
-            pending = []
-        elif op == "Tf" and len(args) > 1:
-            size = abs(float(args[-1]))
-        elif op == "Tm" and len(args) == 6:
-            text = Matrix(*map(float, args))
-        elif op in ("Td", "TD") and len(args) == 2:
-            text = Matrix(1, 0, 0, 1, *map(float, args)) @ text
-        elif op in TEXT_SHOW and group is not None and start is None:
-            m = text @ ctm
-            scale = math.hypot(m.a, m.b)
-            em = size * scale
-            theta = abs(math.degrees(math.atan2(m.b, m.a))) % 180
-            tilted = 12 < theta < 78 or 102 < theta < 168
-            if not args or em < unit * 0.035 or scale == 0:
-                pending.append(None)
-                continue
-            s = args[-1]
-            raw = (
-                "".join(str(v) for v in s if isinstance(v, pdf.String))
-                if isinstance(s, Array)
-                else str(s)
-            )
-            key = raw.strip().lower().replace("\x00", "")
-            known = key in (
-                "draft",
-                "sample",
-                "confidential",
-                "watermark",
-                "preview",
-                "样本",
-                "样张",
-                "草稿",
-                "水印",
-                "仅供参考",
-                "内部资料",
-            )
-            faint = 0.02 < alpha <= 0.65 or 0.55 <= gray < 0.99
-            if not (tilted and (faint or known) or known and faint):
-                pending.append(None)
-                continue
-            width = size * max(1, len(key) * 0.59)
-            rect = view(
-                page, bounds(m.transform(pt) for pt in corners((0, -size * 0.23, width, size)))
-            )
-            rect = tuple(max(0, min(1, v)) for v in rect)
-            # 灰色、倾斜和大字号也常见于图纸和封面。单页必须再有独立的水印语义。
-            on = True if known and faint and (tilted or alpha <= 0.65) else None
-            repeat = ()
-            if tilted and 0.03 <= alpha <= 0.5 and em >= 0.05 * unit and len(key) >= 3:
-                repeat = ("text", key[:180], round(theta / 4))
-            pending.append((i, rect, on, known and faint, repeat))
-        elif op == "ET" and group is not None:
-            if pending and all(pending):
-                for index, box, on, enhanced, repeat in pending:
-                    yield Mark(
-                        "ops",
-                        box,
-                        "PDF 文字水印" if on else "斜字或标题 · 待确认",
-                        on,
-                        data=(index,),
-                        enhanced=enhanced,
-                        repeat=repeat,
-                    )
-            group = None
+        elif op == "ET":
+            text = None
+        elif text is not None:
+            if op == "Tm" and len(args) == 6:
+                text = Matrix(*map(float, args))
+            elif op in ("Td", "TD") and len(args) == 2:
+                text = Matrix(1, 0, 0, 1, *map(float, args)) @ text
+            elif op in ("T*", "'", '"'):
+                text = Matrix(1, 0, 0, 1, 0, -state[-1]) @ text
+            if op in TEXT_SHOW and args and start is None:
+                line.append((i, args[-1], state))
 
 
 def image_data(obj):
@@ -287,7 +302,7 @@ def intersect(a, b):
     return box if box[2] > box[0] and box[3] > box[1] else None
 
 
-def analyze(page):
+def analyze(page, scan_cache):
     plan = Page()
     for i, annot in enumerate(page.get("/Annots", [])):
         if annot.get("/Subtype") == Name.Watermark and "/Rect" in annot:
@@ -301,7 +316,8 @@ def analyze(page):
     def visit(commands, resources, initial, path, ancestors, clip):
         nonlocal largest, scan_image
         used = set()
-        for mark in text_artifacts(page, commands, resources, initial, clip):
+        draws = []
+        for mark in text_artifacts(page, commands, resources, initial, clip, draws):
             used.update(mark.data)
             visible = intersect(mark.box, clip)
             if visible:
@@ -309,13 +325,9 @@ def analyze(page):
         pictures = resources.get("/XObject", {})
         if not pictures:
             return
-        draws = [
-            (i, str(args[0]), state)
-            for i, op, args, state in instructions(commands, resources, initial)
-            if op == "Do" and args
-        ]
         uses = Counter(key for _, key, _ in draws)
-        for i, key, (matrix, alpha, gray) in draws:
+        for i, key, state in draws:
+            matrix = state[0]
             obj = pictures.get(key)
             if i in used or not isinstance(obj, Stream):
                 continue
@@ -339,7 +351,7 @@ def analyze(page):
                 visit(
                     parsed[identity],
                     obj.get("/Resources", resources),
-                    (matrix, alpha, gray),
+                    (matrix, *state[1:]),
                     path + (i,),
                     ancestors | {identity},
                     visible,
@@ -379,13 +391,17 @@ def analyze(page):
     visit(
         pdf.parse_content_stream(page),
         page.resources,
-        (Matrix(), 1.0, 0.0),
+        (Matrix(), 1.0, 0.0, 0, 0, 0),
         (),
         set(),
         (0, 0, 1, 1),
     )
     if scan_image is not None and not any(m.kind == "corner" for m in plan.marks):
-        for mark in detect(image_data(scan_image), document=True):
+        # 仅在本文件内复用同一间接图像对象的检测结果。每页重新映射，勾选互不影响。
+        key = scan_image.objgen
+        if key not in scan_cache:
+            scan_cache[key] = detect(image_data(scan_image), document=True)
+        for mark in scan_cache[key]:
             plan.marks.append(scan_map(mark, plan.scan))
     return plan
 
