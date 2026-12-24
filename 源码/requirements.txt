@@ -1,0 +1,7 @@
+pikepdf==10.18.5
+Pillow==13.0.0
+turbojpeg==0.0.2
+tkinterdnd2==0.7.0
+pyinstaller==6.22.3
+numpy==2.5.5
+pypdfium2==5.16.0
