@@ -1,6 +1,7 @@
 # 仅将发布需要的源码、运行资源和公开说明纳入版本管理。
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/使用说明.txt
 !/docs/
